@@ -40,9 +40,9 @@ recordings. So a release is never trusted on sight -- see is_held().
 
 macOS needs Input Monitoring permission for the hosting terminal
 (System Settings -> Privacy & Security -> Input Monitoring). Windows
-works out of the box; some Linux desktops need the user in the `input`
-group or an X11 session.
+works out of the box.
 """
+import sys
 import threading
 import time
 
@@ -74,6 +74,23 @@ def resolve_key(name: str):
         return keyboard.Key.home
 
 
+def _delivered_as(key) -> tuple:
+    """Every key object the listener may hand over for one configured key.
+
+    Almost always just the key itself. The exception is the right Alt key
+    on Windows: it is also AltGr, one key code under two names, and
+    pynput looks a key up by that code and hands over the second name. A
+    listener waiting for the first would wait for ever, with the key hook
+    working and nothing to show for it. On a Mac the two names are one
+    object, so there is nothing to add."""
+    if sys.platform == "win32" and \
+            key == getattr(keyboard.Key, "alt_r", None):
+        alt_gr = getattr(keyboard.Key, "alt_gr", None)
+        if alt_gr is not None and alt_gr != key:
+            return (key, alt_gr)
+    return (key,)
+
+
 class PTTListener:
     # How long a release must stand unchallenged before it is believed.
     # Comfortably longer than any keyboard's auto-repeat period (measured
@@ -83,26 +100,36 @@ class PTTListener:
 
     def __init__(self, key="home"):
         self._key = resolve_key(key) if isinstance(key, str) else key
+        self._keys = _delivered_as(self._key)
         self._held = False
         self._release_t = None          # a release awaiting confirmation
+        # When the last hold ended, on the clock is_held() goes by: the
+        # release plus the grace it had to stand. None before any hold
+        # has ended. The recorder reads it for the one press it cannot
+        # time by itself, a key that is up before the microphone starts.
+        self.released_at = None
+        # When the key last went down, on the same clock.
+        self._pressed_at = None
         self._press_evt = threading.Event()
+        self._stopped = False
         self._listener = keyboard.Listener(on_press=self._on_press,
                                            on_release=self._on_release)
         self._listener.daemon = True
         self._listener.start()
 
     def _on_press(self, k):
-        if k != self._key:
+        if k not in self._keys:
             return
         # A press cancels any pending release: that release was auto-repeat,
         # not a human letting go.
         self._release_t = None
         if not self._held:                      # filter key-repeat
             self._held = True
+            self._pressed_at = time.monotonic()
             self._press_evt.set()
 
     def _on_release(self, k):
-        if k == self._key:
+        if k in self._keys:
             # PROVISIONAL. Believed only if no press follows; see _settle().
             self._release_t = time.monotonic()
 
@@ -113,9 +140,12 @@ class PTTListener:
                 time.monotonic() - r >= self.RELEASE_GRACE:
             self._held = False
             self._release_t = None
+            self.released_at = r + self.RELEASE_GRACE
 
     def wait_press(self):
-        """Block until the key goes DOWN (one event per physical press)."""
+        """Block until the key goes DOWN (one event per physical press),
+        or until stop() is called. Returns the time.monotonic() reading
+        of the key going down, or None when stop() ended the wait."""
         # Settled on a loop, not once. A release landing after the last
         # is_held() poll leaves _held provisionally True, and a single
         # settle-then-wait would then block forever: the next press is
@@ -123,9 +153,25 @@ class PTTListener:
         while True:
             self._settle()
             if self._press_evt.wait(timeout=self.RELEASE_GRACE):
+                if self._stopped:
+                    return None
                 self._press_evt.clear()
-                return
+                return self._pressed_at
+
+    def stop(self):
+        """Release wait_press() and the key hook, for good, and report
+        the key as let go. The caller is on its way out: a thread left
+        blocked in wait_press(), or still recording a hold whose release
+        can no longer arrive, would keep the whole process alive after
+        the session has ended."""
+        self._stopped = True
+        self._held = False              # no release will arrive to say so
+        self._press_evt.set()
+        try:
+            self._listener.stop()
+        except Exception:
+            pass
 
     def is_held(self) -> bool:
         self._settle()
-        return self._held
+        return self._held and not self._stopped

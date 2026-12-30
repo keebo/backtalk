@@ -45,6 +45,8 @@ fi
 # before launching (sub-second when already current). --inexact keeps
 # anything the person's agent added on purpose; a missing package
 # (a half-finished install, a drifted env) heals here instead of
-# crashing on import. If it fails (offline), launch anyway.
-uv sync -q --inexact 2>/dev/null || true
-exec uv run python -m backtalk.main "$@" 2> >(grep -vi "pkg_resources\|VIRTUAL_ENV" >&2)
+# crashing on import. If it fails (offline), launch anyway, on what is
+# already installed: --no-sync keeps `uv run` from trying the same
+# reconcile again and refusing to start when it cannot be done.
+uv sync -q --inexact 2>/dev/null || echo "[backtalk] could not bring its packages up to date (no network?). Starting on what is already installed. Run 'uv sync --inexact' in this folder to see why." >&2
+exec uv run --no-sync python -m backtalk.main "$@" 2> >(grep -vi "pkg_resources\|VIRTUAL_ENV" >&2)

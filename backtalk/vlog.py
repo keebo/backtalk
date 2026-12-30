@@ -51,11 +51,60 @@ def _init_console():
         ctypes.windll.kernel32.SetConsoleCP(65001)
     except Exception:
         pass
+    _quick_edit_off()
     for stream in (sys.stdout, sys.stderr):
         try:
             stream.reconfigure(encoding="utf-8", errors="replace")
         except Exception:
             pass
+
+
+_QUICK_EDIT = 0x0040        # ENABLE_QUICK_EDIT_MODE
+_EXTENDED_FLAGS = 0x0080    # ENABLE_EXTENDED_FLAGS
+
+
+def _quick_edit_off():
+    """Stop a click in a classic Windows console from freezing the voice.
+
+    With QuickEdit on, a click inside the window starts a text selection,
+    and while a selection is open Windows holds up every program that
+    writes to that console. This one writes from the thread that runs the
+    whole conversation, so one stray click stalls everything, silently,
+    until Enter or Esc is pressed in that window.
+
+    QuickEdit is switched off for this console and nothing else in its
+    mode is touched. Text can still be selected from the window's own
+    menu (Edit, Mark). The mode it had is put back at exit, so a terminal
+    that launched the voice line is left the way it was found.
+
+    Only called on Windows. Never raises: with no real console behind
+    stdin (a pipe, a file) there is nothing to change."""
+    try:
+        import atexit
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.GetStdHandle.argtypes = [wintypes.DWORD]
+        k32.GetStdHandle.restype = wintypes.HANDLE
+        k32.GetConsoleMode.argtypes = [wintypes.HANDLE,
+                                       ctypes.POINTER(wintypes.DWORD)]
+        k32.GetConsoleMode.restype = wintypes.BOOL
+        k32.SetConsoleMode.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        k32.SetConsoleMode.restype = wintypes.BOOL
+        stdin = k32.GetStdHandle(-10)              # STD_INPUT_HANDLE
+        mode = wintypes.DWORD()
+        if not k32.GetConsoleMode(stdin, ctypes.byref(mode)):
+            return
+        had = mode.value
+        if not had & _QUICK_EDIT:
+            return
+        # Windows only honours a QuickEdit change that comes with the
+        # extended-flags bit set.
+        if k32.SetConsoleMode(stdin, (had & ~_QUICK_EDIT) | _EXTENDED_FLAGS):
+            atexit.register(k32.SetConsoleMode, stdin,
+                            had | _EXTENDED_FLAGS)
+    except Exception:
+        pass
 
 
 _init_console()
@@ -66,7 +115,12 @@ def log(line: str):
         print(line, flush=True)
     except UnicodeEncodeError:
         # Last resort if the console refused UTF-8: readable beats fatal.
-        print(line.encode("ascii", "replace").decode("ascii"), flush=True)
+        try:
+            print(line.encode("ascii", "replace").decode("ascii"), flush=True)
+        except Exception:
+            pass
+    except Exception:
+        pass  # a window that is gone must not cost the line its place in the file
     try:
         LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
         # encoding pinned on purpose. The default is the platform's, which

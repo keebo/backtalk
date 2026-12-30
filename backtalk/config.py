@@ -135,7 +135,12 @@ DEFAULTS = {
     # Models: tiny.en / base.en / small.en / medium.en — small.en is the
     # accuracy/speed sweet spot on a normal machine.
     "stt_model": "small.en",
-    # "auto" uses CUDA when present, otherwise CPU. int8 keeps CPU fast.
+    # "auto" tries an NVIDIA GPU and uses it only when a working CUDA
+    # runtime is installed; that is tested at start-up, and a GPU that
+    # fails the test is reported in the log before the CPU takes over.
+    # A machine with no NVIDIA GPU runs on the CPU with no such line.
+    # int8 keeps the CPU fast. (Apple Silicon Macs use their own GPU
+    # path and ignore this.)
     "stt_device": "auto",
     "stt_compute": "int8",
     # The microphone to record from, matched by NAME. "" means whatever
@@ -155,6 +160,35 @@ DEFAULTS = {
     #
     # NOT "stt_device" below, which is the Whisper COMPUTE device.
     "mic_device": "",
+    # The speaker the voice plays through, matched by NAME exactly like
+    # mic_device. "" means the system's default output, opened once when
+    # the voice first speaks.
+    #
+    # Set a real device name to PIN the voice to it, so it no longer
+    # depends on what the system calls the default: a headset, a phone or
+    # a virtual device taking over the default cannot take the voice with
+    # it. The log names the device the voice is on (look for
+    # "[mouth] speaker:"). A name matching nothing falls back to the
+    # default and logs the outputs it did find.
+    "speaker_device": "",
+    # The format the voice is sent to the speaker in. Leave both alone
+    # unless the voice is SILENT while the log looks healthy: some
+    # Windows sound devices accept the built-in voice's native format
+    # (24000 Hz, one channel) without an error and play nothing.
+    #   speaker_channels: 1, or 2 to send the same audio to both channels.
+    #   speaker_rate: 0 for the voice engine's own rate, or a rate that
+    #     is a whole multiple of it (48000 for the built-in voice). Any
+    #     other value is ignored, with a line in the log.
+    # A setting the device refuses falls back to the default speaker in
+    # the native format and says so in the log.
+    "speaker_channels": 1,
+    "speaker_rate": 0,
+    # While one piece of a reply is playing, the next is already being
+    # prepared, so a long reply has no pause between its pieces. Set
+    # false only if the voice crackles during longer replies on a slow
+    # machine: each piece is then prepared after the one before it has
+    # finished, at the cost of a pause between them.
+    "prepare_ahead": True,
     # Optional premium voice: ElevenLabs on YOUR key. The key NEVER
     # goes in a file: it's read from the macOS Keychain (item
     # `backtalk-elevenlabs`) or Linux secret-tool, with the
