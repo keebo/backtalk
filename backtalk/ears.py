@@ -39,6 +39,7 @@ import sounddevice as sd
 import webrtcvad
 
 from backtalk.config import CFG
+from backtalk.mlx_lock import mlx_guard
 from backtalk.vlog import log
 
 RATE = 16000
@@ -350,9 +351,12 @@ def transcribe(pcm: np.ndarray) -> str:
     lang = "en" if CFG["stt_model"].endswith(".en") else None
     if _backend == "mlx":
         import mlx_whisper
-        text = mlx_whisper.transcribe(audio, path_or_hf_repo=model,
-                                      language=lang,
-                                      verbose=None)["text"].strip()
+        with mlx_guard("ears") as acquired:
+            if not acquired:
+                return ""
+            text = mlx_whisper.transcribe(audio, path_or_hf_repo=model,
+                                          language=lang,
+                                          verbose=None)["text"].strip()
     else:
         segments, _ = model.transcribe(audio, language=lang)
         text = "".join(s.text for s in segments).strip()

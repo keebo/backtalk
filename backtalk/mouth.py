@@ -54,6 +54,7 @@ import numpy as np
 import sounddevice as sd
 
 from backtalk.config import CFG
+from backtalk.mlx_lock import mlx_guard
 from backtalk.vlog import log, log_debug
 
 KOKORO_RATE = 24000
@@ -387,17 +388,21 @@ def _stream_kokoro_mlx(text: str, voice: str | None = None):
     genuinely hung generate() call only stalls the one sentence it
     belongs to, not every sentence queued after it.
 
-    Known, accepted residual risk, not fully closed: if this abandons a
-    stalled call, that background thread is still technically alive
-    inside model.generate() on the shared _mlx_model object. If the
-    VERY NEXT sentence starts generating before that orphaned thread
-    ever returns, two calls run concurrently against the same model.
-    Unconfirmed whether mlx-audio's generate() is safe under that
-    exact condition -- not treated as blocking here because it's a
-    low-probability compounding case, and even a possible glitch from
-    it is strictly better than the guaranteed, total silence this
-    fixes. Revisit if a new, different-shaped audio artifact shows up
-    specifically following a logged stall."""
+    Previously-known, now-closed risk: if this abandons a stalled call,
+    that background thread is still technically alive inside
+    model.generate() on the shared _mlx_model object. If the VERY NEXT
+    sentence started generating before that orphaned thread ever
+    returned, two calls would run concurrently against the same model
+    -- and, confirmed live 2026-11-18, concurrent MLX/Metal GPU calls
+    from different threads (this orphaned-thread case, or ears.py/
+    local_llm.py's own MLX calls landing at the same moment) can hard-
+    abort the whole process (SIGABRT / MTLReleaseAssertionFailure, not
+    a Python exception anything here could catch). mlx_guard (see
+    mlx_lock.py) now serializes every real MLX call across all three
+    subsystems, closing this -- an orphaned stalled thread still holds
+    that shared lock until it eventually returns, but the NEXT
+    sentence's _produce() now waits for it (or times out and skips,
+    same as any other stall) instead of racing it on the GPU."""
     model = warm_mlx()
     v = voice or CFG["voice"]
     lang = (v or "bm_lewis")[0]
@@ -413,8 +418,11 @@ def _stream_kokoro_mlx(text: str, voice: str | None = None):
         import mlx.core as mx
         mx.set_default_stream(mx.new_thread_unsafe_stream(mx.gpu))
         try:
-            for result in model.generate(text, voice=v, lang_code=lang, speed=speed):
-                chunk_q.put(result)
+            with mlx_guard("mouth") as acquired:
+                if not acquired:
+                    return
+                for result in model.generate(text, voice=v, lang_code=lang, speed=speed):
+                    chunk_q.put(result)
         except Exception as e:
             chunk_q.put(e)
         finally:

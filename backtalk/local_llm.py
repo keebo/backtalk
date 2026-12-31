@@ -32,6 +32,7 @@ from zoneinfo import ZoneInfo
 
 from backtalk import date_calc, math_calc
 from backtalk.config import CFG
+from backtalk.mlx_lock import mlx_guard
 from backtalk.vlog import log
 
 _model = None
@@ -158,9 +159,14 @@ def _generate_raw(model, tokenizer, text: str, system: str | None = None,
     logits_processors = make_logits_processors(
         repetition_penalty=cfg.get("repetition_penalty", 1.15),
         repetition_context_size=cfg.get("repetition_context_size", 400))
-    out = _mlx_generate(model, tokenizer, prompt=prompt,
-                        max_tokens=max_tokens, verbose=False,
-                        logits_processors=logits_processors)
+    with mlx_guard("local_llm") as acquired:
+        if not acquired:
+            raise RuntimeError(
+                "local_llm: could not get the shared MLX lock -- "
+                "mouth or ears is stalled using the GPU")
+        out = _mlx_generate(model, tokenizer, prompt=prompt,
+                            max_tokens=max_tokens, verbose=False,
+                            logits_processors=logits_processors)
     return out.strip()
 
 

@@ -55,6 +55,7 @@ Say "goodbye <name>" / "end voice mode" to hang up. Ctrl-C works.
 """
 import asyncio
 import json
+import os
 import queue
 import re
 import signal
@@ -720,6 +721,46 @@ def _rosa_queue_loop():
             time.sleep(2.0)
 
 
+def _thread_monitor_loop():
+    """Watches this process's own OS thread count for the rest of its
+    life -- added 2026-11-24 after a real crash (TROUBLESHOOTING.md's
+    2026-11-24 entry) where a backtalk process up for ~5d21h died with
+    800 OS threads, 755 of them leaked MLX `StreamThread` scheduler
+    workers, aborting with a Metal GPU assertion failure. The exact
+    leaking call site (which of mouth/ears/local_llm, under what
+    trigger) is still unknown -- the short synthetic repro scripts
+    (repro_mlx_stream_leak*.py) never ran long enough to surface it.
+
+    This doesn't fix the leak -- it logs a real growth curve into
+    backtalk.log so the NEXT crash can be correlated against this same
+    log's own activity (state transitions, which subsystem was talking
+    when the count ticked up) instead of needing another blind multi-
+    day wait for a fresh crash-reporter dump to even confirm the shape
+    of the problem again.
+
+    `ps -M <pid>` (not `threading.active_count()`, which only sees
+    Python-level Thread objects, not MLX's native scheduler threads) --
+    the same tool the crash reporter itself counts with, and what
+    repro_mlx_stream_leak.py already used for the same reason.
+
+    Every 15 minutes: frequent enough to build a real curve over a
+    multi-day run (roughly 100-500 data points for any realistic
+    uptime before the next crash) without flooding backtalk.log."""
+    import subprocess
+
+    pid = os.getpid()
+    while True:
+        try:
+            out = subprocess.run(
+                ["ps", "-M", str(pid)], capture_output=True, text=True, timeout=10
+            ).stdout
+            count = max(0, len([line for line in out.strip().split("\n") if line.strip()]) - 1)
+            log(f"[thread-monitor] os_threads={count}")
+        except Exception as e:
+            log(f"[thread-monitor] failed: {e!r}")
+        time.sleep(15 * 60)
+
+
 async def speak_reply_local(mouth: Mouth, text: str) -> bool:
     """Answers entirely with the local model — no Claude turn at all,
     so zero tokens spent. Returns True once spoken; False if local
@@ -842,11 +883,9 @@ async def speak_reply(brain: WarmBrain, mouth: Mouth, text: str,
     2-sentence breaths — fuller chunks get livelier prosody (single
     short sentences come out flat).
 
-    Routes self-contained questions to the local model first when
-    local_llm.enabled — see router.py for the local-vs-cloud call and
-    speak_reply_local for that path. "Ask Cipher directly" (or a few
-    close variants) forces cloud regardless of what the router would
-    have picked.
+    Defaults to cloud (see router.py, changed 2026-11-13) — local only
+    runs when Kevin explicitly addresses Rosa by name (strip_force_local)
+    or asks for a proofread. See speak_reply_local for that path.
 
     interrupted_reply carries the mouth.shut_up() finding from handle()
     -- deliberately NOT baked into `text` before this point. Every
@@ -1148,6 +1187,16 @@ async def amain():
                     if signals.mic_recently_primed(3.0):
                         break
                     await asyncio.sleep(0.25)
+    # The greeting is always Cipher's own voice, never Rosa's -- but
+    # .voice_source is a plain file on disk with no reset-on-startup, so
+    # if the PREVIOUS session's last routed turn was local (Rosa) and it
+    # crashed/restarted before anything re-routed, that stale "rosa" tag
+    # sits there through this entire startup and the greeting itself,
+    # showing the wrong name on the face. Found live 2026-11-10 right
+    # after a restart. Same root cause, different code path, as the
+    # 2026-09-06 console-command fix below (_run_console_inner) --
+    # explicitly stamp the source before anything that speaks as Cipher.
+    signals.set_source("cloud")
     mouth.say(CFG["greeting"])
 
     loop = asyncio.get_event_loop()
@@ -1310,6 +1359,7 @@ async def amain():
     threading.Thread(target=_typed_reader, args=(typed_q,), daemon=True).start()
     threading.Thread(target=_browser_typed_reader, args=(typed_q,), daemon=True).start()
     threading.Thread(target=_rosa_queue_loop, daemon=True).start()
+    threading.Thread(target=_thread_monitor_loop, daemon=True).start()
     typed_fut: asyncio.Future | None = None
 
     async def run_console(verb):

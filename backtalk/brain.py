@@ -437,6 +437,7 @@ class WarmBrain:
         # tool call with side effects, so re-issuing it blind isn't safe.
         yielded_any = False
         _last_assistant_text = ""
+        _streamed_accum = []
         try:
             await self._client.query(utterance)
             log_debug(f"[brain] >> {tag!r}")
@@ -498,6 +499,7 @@ class WarmBrain:
                                                  buf[m.end():])
                                 if sentence:
                                     yielded_any = True
+                                    _streamed_accum.append(sentence)
                                     yield sentence
                     elif ev.get("type") == "content_block_stop":
                         # End of a speech block (e.g. right before a tool
@@ -510,6 +512,7 @@ class WarmBrain:
                         buf = ""
                         if tail:
                             yielded_any = True
+                            _streamed_accum.append(tail)
                             yield tail
                 elif t == "ResultMessage":
                     try:
@@ -528,17 +531,45 @@ class WarmBrain:
             tail = buf.strip()
             if tail:
                 yielded_any = True
+                _streamed_accum.append(tail)
                 yield tail
-            if not yielded_any:
+            # Confirmed live 2026-12-14: a long, tool-heavy turn's closing
+            # reply can arrive as one complete AssistantMessage with no
+            # matching StreamEvent deltas (same no-deltas case the 2026-10-18
+            # diagnostic above was watching for), while EARLIER shorter
+            # updates in that same turn streamed normally and already set
+            # yielded_any True. That made the old "turn was totally silent"
+            # check below blind to this case — it only fires when NOTHING
+            # in the whole turn was ever yielded, not when the LAST block
+            # was dropped after good earlier output. Comparing the last
+            # AssistantMessage's text against everything actually streamed
+            # this turn catches that drop too, without re-speaking text
+            # that already went out normally.
+            #
+            # Bug fixed live 2026-12-14, same session: the first real
+            # restart with this code DUPLICATED a whole reply out loud.
+            # Cause: this used to join _streamed_accum with "" (no
+            # separator), so "Confirmed... gone." + "The fix is loaded."
+            # became "...gone.The fix..." -- missing the space the raw
+            # AssistantMessage text actually has between sentences. The
+            # substring check then failed on perfectly-already-spoken
+            # text and re-yielded the whole thing a second time.
+            # Whitespace-normalizing both sides (collapse all runs of
+            # whitespace to single spaces) makes the comparison tolerant
+            # of exactly that kind of join/formatting mismatch.
+            _spoken_norm = " ".join(" ".join(_streamed_accum).split())
+            _last_norm = " ".join(_last_assistant_text.split()) if _last_assistant_text else ""
+            if _last_norm and _last_norm not in _spoken_norm:
+                log(f"[brain] {tag!r} final assistant text never streamed — "
+                    f"surfacing it instead of dropping it")
+                yielded_any = True
+                yield _last_assistant_text
+            elif not yielded_any:
                 log(f"[brain] {tag!r} ended with zero spoken output — "
                     f"likely a mispaired stream boundary, surfacing instead "
                     f"of going silent")
-                if _last_assistant_text:
-                    # Speak what Claude Code actually said (often an error)
-                    yield _last_assistant_text
-                else:
-                    yield ("Sorry, I think that got lost somewhere — "
-                           "can you ask that again?")
+                yield ("Sorry, I think that got lost somewhere — "
+                       "can you ask that again?")
         except asyncio.CancelledError:
             raise    # a normal interrupt — reset_turn handles this path
         except Exception as e:

@@ -17,24 +17,27 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Local-vs-cloud routing for backtalk's dispatch loop.
 
-The point isn't task "difficulty" — it's whether a question needs
-anything Claude alone has: tools, vault access, or memory of this
-conversation. Every turn that reaches Claude reloads the full system
-prompt and tool set regardless of how simple the question is, so a
-self-contained question (a quick fact, a bit of math, rephrasing a
-sentence) costs real tokens for no reason.
+Default leans CLOUD, not local — changed 2026-11-13 at Kevin's
+explicit call. The previous default-local design (see git history for
+the long version) depended on reliably detecting "Cipher" as the cue
+to leave local — but that cue is exactly the thing Whisper sometimes
+drops: a short word immediately followed by a distinct pause is a
+known failure mode (confirmed live 2026-11-13 against saved debug
+wavs, reproduced across multiple Whisper model sizes, several decoding
+parameters, and audio preprocessing attempts — see backtalk's
+TROUBLESHOOTING.md for the full writeup). When the cue that was
+supposed to trigger the SAFE default gets silently eaten, the message
+vanishes into Rosa instead, often with no sign anything went wrong.
+Kevin also rarely talks to Rosa at all, which makes the asymmetry
+worse: defaulting local on a dropped cue fails toward the rare case
+AND the costly-to-miss one, while defaulting cloud fails (if it ever
+does) toward the common case and the cheap-to-notice one.
 
-Deliberately rule-based, not model-judged: letting the small local
-model decide its own routing is an easy way for it to quietly misroute
-something that actually needed Claude. A keyword miss is at least
-visible in the log and easy for Kevin to tune by editing the list
-below — a bad judgment call by a 7B model is neither.
-
-Default leans LOCAL, not cloud: unmatched text routes local. This is
-safe specifically because the voice/face indicator (see main.py's
-speak_reply_local and signals.set_source) always tells Kevin which one
-answered, and the force-cloud phrase below is the escape hatch for
-"no, I want the real answer" without more than half a second of talking.
+Addressing Rosa by name is the one thing that still reliably routes
+local — handled upstream by strip_force_local(), checked before this
+module's route() is ever called. By the time text reaches route()
+below, every explicit-Rosa path has already had its chance, so the
+only sane fallback left is cloud, unconditionally.
 """
 import re
 
@@ -47,46 +50,10 @@ import re
 # needs adding once here.
 _CIPHER_MISHEARINGS = ("cipher", "cypher", "slipher", "stifer", "sniper")
 
-# Phrase-level mishearings: not a garbled single word like the ones
-# above, but a whole different phrase Whisper substitutes for "Cipher,"
-# at the start of an utterance. Kept separate from _CIPHER_MISHEARINGS
-# because that tuple also feeds FORCE_CLOUD_PHRASES/_RESEND_LAST_CUES
-# templates below ("ask {m} directly", "send that to {m}") where
-# "sorry for" wouldn't make sense substituted in. Confirmed live
-# 2026-09-21: "Cipher, the snippet is working now" was transcribed as
-# "Sorry for the snippet is working now" and fell through to Rosa.
-_CIPHER_PHRASE_MISHEARINGS = ("sorry for",)
-
-# Any of these appearing routes to Claude. Substring match, lowercase,
-# deliberately broad — biased toward over-routing to cloud rather than
-# under-routing, since a mistaken cloud turn just costs some tokens
-# while a mistaken local turn risks a wrong answer read as YOUR answer.
-CLOUD_KEYWORDS = (
-    # memory / conversation history
-    "remember", "recall", "earlier", "yesterday", "last time",
-    "we talked", "we discussed", "you said", "you told me",
-    # tool / action verbs
-    "check", "look up", "look into", "find ", "search",
-    "email", "send ", "message", "text ",
-    "schedule", "calendar", "meeting", "appointment",
-    "commit", "push ", "git ", "code", "fix ", "bug", "file ", "edit",
-    "run ", "execute", "restart", "open ", "close ",
-    "remind me", "task", "todo", "to-do",
-    # this system and Kevin's own tools/data
-    "vault", "note", "daily note", "active priorit",
-    "wrike", "hedy", "gmail", "calendar", "drive",
-    "backtalk", "visualizer", "kokoro",
-    "routine", "trigger", "p2p", "bravespan",
-    # URLs and links: Rosa has no internet access at all, so a link is
-    # ALWAYS a cloud question, unconditionally — confirmed missed live
-    # 2026-08-31 when a pasted GitHub URL fell through (no other keyword
-    # matched) and Rosa hallucinated a description of the repo from its
-    # name alone instead of declining.
-    "http", "www.",
-) + _CIPHER_MISHEARINGS + _CIPHER_PHRASE_MISHEARINGS
-
-# Spoken to force a question to Claude regardless of what the keyword
-# scan would have decided — the explicit override Kevin asked for.
+# Spoken to explicitly call out Cipher by name and strip the preamble
+# before it's sent on — redundant with the cloud default for routing
+# purposes now, but still useful so "ask Cipher directly, ..." doesn't
+# just get forwarded verbatim with that instruction still attached.
 # Matched as a PREFIX after normalization, so it's stripped cleanly
 # off the front of the utterance.
 FORCE_CLOUD_PHRASES = tuple(
@@ -172,12 +139,11 @@ def strip_proofread(text: str) -> tuple[str, bool]:
 
 
 def route(text: str) -> str:
-    """"local" or "cloud" — see module docstring for the reasoning."""
-    low = text.lower()
-    for kw in CLOUD_KEYWORDS:
-        if kw in low:
-            return "cloud"
-    return "local"
+    """"local" or "cloud" — see module docstring for the reasoning.
+    By the time text reaches here, strip_force_local() has already had
+    its shot at catching an explicit "Rosa, ..." — nothing left to
+    check for, so this is unconditional."""
+    return "cloud"
 
 
 # Phrases that ask Kevin for a decision without necessarily ending the
