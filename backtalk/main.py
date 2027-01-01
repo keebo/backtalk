@@ -58,6 +58,7 @@ import json
 import os
 import queue
 import re
+import signal
 import socket
 import sys
 import threading
@@ -1806,6 +1807,16 @@ async def amain():
                     or signals.is_silent_mode()
                     or (not barge_in and mouth.speaking))
         mic_fails = 0
+        # Graceful hangup from outside: the Stream Deck's Talk button
+        # (fullstack-agent/start.sh) sends SIGUSR1 before starting a new
+        # session. Same goodbye as the quit phrase. No such signal on
+        # Windows.
+        hangup = asyncio.Event()
+        try:
+            loop.add_signal_handler(signal.SIGUSR1, hangup.set)
+        except (NotImplementedError, AttributeError):
+            pass
+        hangup_fut = asyncio.ensure_future(hangup.wait())
         while True:
             if _MIC["gen"] != mic_gen_seen:
                 mic_gen_seen = _MIC["gen"]
@@ -1819,7 +1830,7 @@ async def amain():
                 typed_fut = loop.run_in_executor(None, typed_q.get)
             if press_fut is None:
                 press_fut = loop.run_in_executor(None, ptt.wait_press)
-            waiters = {press_fut, typed_fut}
+            waiters = {press_fut, typed_fut, hangup_fut}
             if _MIC["mode"] == "open":
                 if mic_fut is None:
                     g = _MIC["gen"]
@@ -1836,6 +1847,15 @@ async def amain():
                 waiters.add(mic_fut)
             done, _ = await asyncio.wait(
                 waiters, return_when=asyncio.FIRST_COMPLETED)
+            if hangup_fut in done:
+                log("[backtalk] SIGUSR1: hanging up gracefully")
+                if speak_task and not speak_task.done():
+                    speak_task.cancel()
+                _deny_pending()
+                mouth.shut_up()
+                mouth.say(CFG["signoff"])
+                mouth.wait_done(timeout=15)
+                return
             if typed_fut in done:
                 text = typed_fut.result(); typed_fut = None
                 if text and not await handle(text, by="typed"):
