@@ -54,6 +54,12 @@ _LOADING_PID_FILE = os.path.join(_DIR, ".voice_loading_pid")
 _DIRECTION_FILE = os.path.join(_DIR, ".voice_direction")
 _REPLY_DONE_FILE = os.path.join(_DIR, ".voice_reply_done")
 _RATE_LIMIT_FILE = os.path.join(_DIR, ".voice_rate_limits")
+_MODEL_FILE = os.path.join(_DIR, ".voice_model")
+_TRANSCRIPT_FILE = os.path.join(_DIR, ".voice_transcript")
+_ACTIVITY_FILE = os.path.join(_DIR, ".agent_activity")
+_SILENT_MODE_FILE = os.path.join(_DIR, ".silent_mode")
+_TYPED_INPUT_FILE = os.path.join(_DIR, ".typed_input")
+_TRANSCRIPT_MAX = 60
 
 _BH = CFG.get("barehands_state_dir") or ""
 _BH_STATE = os.path.join(_BH, "state") if _BH else ""
@@ -259,6 +265,179 @@ def set_rate_limit(window: str, utilization, resets_at):
         pass
 
 
+def set_model(tier: str):
+    """Which model tier is live -- "fast", "deep", "fable", or "haiku".
+    Written at startup and on every voice-console model switch, so a
+    face's model selector can show the real current state instead of
+    guessing. KNOWN GAP: a raw slash-command switch typed straight to
+    the SDK (e.g. "/model claude-fable-5-2" in the terminal) bypasses
+    the console verbs and so never lands here -- the selector shows
+    the last console-driven state until the next real switch. Never
+    raises."""
+    try:
+        with open(_MODEL_FILE, "w") as f:
+            f.write(tier)
+    except OSError:
+        pass
+
+
+def clear_visual_history():
+    """Empty the transcript captions and the activity feed on the face.
+
+    Called once at startup, before anything else, regardless of whether
+    resume_last_session reattaches the underlying Claude conversation —
+    the two are kept independent: the brain can remember everything, the
+    screen should only show this session. Both files are
+    written to a temp path and replaced, same as every other write on this
+    bus, so a face polling mid-write never reads a half-cleared file.
+    Never raises: a launch must not fail because a stale caption couldn't
+    be wiped."""
+    for path in (_TRANSCRIPT_FILE, _ACTIVITY_FILE):
+        try:
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write("[]")
+            os.replace(tmp, path)
+        except OSError:
+            pass
+
+
+def transcript(role: str, text: str):
+    """Append one spoken line to the rolling conversation transcript.
+
+    Subtitles, and a scrollback for when the room was noisy or the
+    listener was not listening. `role` is "you" or the agent's name.
+
+    Kept to the last _TRANSCRIPT_MAX lines: this is a live caption track,
+    not a log. The real log is already in logs/backtalk.log. Written to a
+    temp file and replaced, so a face polling ~8x/sec can never read a
+    half-written file. Never raises."""
+    text = " ".join(str(text).split())
+    if not text:
+        return
+    try:
+        try:
+            with open(_TRANSCRIPT_FILE, encoding="utf-8") as f:
+                lines = json.load(f)
+            if not isinstance(lines, list):
+                lines = []
+        except (OSError, ValueError):
+            lines = []
+        lines.append({"ts": time.time(), "role": str(role), "text": text})
+        lines = lines[-_TRANSCRIPT_MAX:]
+        tmp = _TRANSCRIPT_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(lines, f, ensure_ascii=False)
+        os.replace(tmp, _TRANSCRIPT_FILE)
+    except OSError:
+        pass
+
+
+def is_silent_mode() -> bool:
+    """A face's toggle (ai-visualizer's /mode endpoint) writes here.
+    Silent mode: no TTS, no thinking cue, no push-to-talk -- typed
+    input via .typed_input replaces all three. Never raises; a missing
+    or malformed file just means voice mode, the normal default."""
+    try:
+        with open(_SILENT_MODE_FILE) as f:
+            return f.read().strip() == "1"
+    except OSError:
+        return False
+
+
+def get_typed_input() -> str | None:
+    """One pending typed message from a face's chat box (ai-visualizer's
+    /type endpoint), or None. Read-and-clear: the file is emptied the
+    instant it's read so the same line is never picked up twice. Not
+    a queue -- Kevin submits one message, waits for the reply, submits
+    the next, same shape as a spoken turn."""
+    try:
+        with open(_TYPED_INPUT_FILE) as f:
+            text = f.read().strip()
+    except OSError:
+        return None
+    if not text:
+        return None
+    try:
+        with open(_TYPED_INPUT_FILE, "w"):
+            pass
+    except OSError:
+        pass
+    return text
+
+
+def close_visualizer_tab():
+    """Best-effort: close the browser tab ai-visualizer's server.py
+    auto-opened, on hang-up. macOS only (AppleScript, same approach as
+    ducking.py); a silent no-op if the tab's already closed, the
+    browser isn't running, or we're not on macOS. Never raises.
+
+    If ai-visualizer.json sets "open_app" (a standalone .app -- e.g. a
+    Safari "Add to Dock" web app -- that server.py launches instead of a
+    browser tab, see ai-visualizer/server.py's open_visualizer() -- or a
+    list of them, when more than one face has its own pinned app), quit
+    all of them too. They're separate applications, not Safari/Chrome
+    tabs, so the URL-matching tab-close below can never reach them."""
+    if sys.platform != "darwin":
+        return
+    port = 8790
+    open_app = None
+    try:
+        with open(os.path.join(_DIR, "ai-visualizer.json")) as f:
+            cfg = json.load(f)
+            port = int(cfg.get("port", port))
+            open_app = cfg.get("open_app")
+    except (OSError, ValueError, TypeError):
+        pass
+    # Match both hostname forms -- "127.0.0.1" and "localhost" resolve to
+    # the same server but are different strings, and a plain "contains"
+    # check won't bridge them. Found 2026-09-05: a tab opened via
+    # "http://localhost:8790/..." was silently missed by a 127.0.0.1-only
+    # needle.
+    needle_ip = f"127.0.0.1:{port}"
+    needle_host = f"localhost:{port}"
+    match = (f'(URL of t contains "{needle_ip}") or '
+             f'(URL of t contains "{needle_host}")')
+    scripts = [
+        f'''
+        if application "Google Chrome" is running then
+            tell application "Google Chrome"
+                repeat with w in windows
+                    repeat with t in (tabs of w)
+                        if {match} then close t
+                    end repeat
+                end repeat
+            end tell
+        end if
+        ''',
+        f'''
+        if application "Safari" is running then
+            tell application "Safari"
+                repeat with w in windows
+                    repeat with t in (tabs of w)
+                        if {match} then close t
+                    end repeat
+                end repeat
+            end tell
+        end if
+        ''',
+    ]
+    if open_app:
+        apps = open_app if isinstance(open_app, list) else [open_app]
+        for app in apps:
+            scripts.append(f'''
+            if application "{app}" is running then
+                tell application "{app}" to quit
+            end if
+            ''')
+    for script in scripts:
+        try:
+            subprocess.run(["osascript", "-e", script],
+                            capture_output=True, text=True, timeout=2.0)
+        except Exception:
+            pass
+
+
 def _player_cmd(path: str) -> list[str] | None:
     if sys.platform == "darwin":
         return ["afplay", "-v", "0.35", path]
@@ -275,6 +454,8 @@ def _player_cmd(path: str) -> list[str] | None:
 def static_start():
     """Optional thinking sound — plays while the brain works."""
     global _static_proc
+    if is_silent_mode():
+        return
     if not _THINKING_SOUND or not os.path.exists(_THINKING_SOUND):
         return
     static_stop()

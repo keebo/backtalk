@@ -1214,6 +1214,7 @@ class WarmBrain:
                         buf = ""
                         if tail:
                             yield tail
+                        yield None    # block ended: speak what is held
                 elif t == "ResultMessage":
                     self._tally(msg)
                     self._remember_session(msg)
@@ -1241,6 +1242,8 @@ if __name__ == "__main__":
                        "And what's two plus two, spoken like yourself?"):
             t0 = time.time()
             async for s in b.ask_stream(prompt):
+                if s is None:
+                    continue
                 print(f"  ({time.time()-t0:4.1f}s) {s}", flush=True)
         await b.stop()
 

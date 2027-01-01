@@ -47,13 +47,20 @@ DEFAULTS = {
     # can silently land on an older model. The fast tier is most of the
     # speed difference people ask about; a deep-work model makes every
     # reply noticeably slower and burns usage doing it.
-    "model": "claude-sonnet-5",
+    "model": "claude-sonnet-5-6",
     # The deep-work model for the voice console's "switch to the deep
     # model" command ("back to the fast model" returns to "model"
     # above). Full id ON PURPOSE, same reasoning as "model". The switch
     # lasts one session and is always spoken; this default never moves
     # by itself.
-    "deep_model": "claude-opus-5",
+    "deep_model": "claude-opus-5-6",
+    # Same pattern as deep_model, for the voice console's "switch to
+    # fable" command ("back to the fast model" also returns from here).
+    # Full id ON PURPOSE, same reasoning as "model".
+    "fable_model": "claude-fable-5-2",
+    # Same pattern again, for "switch to haiku" -- the fast, low-cost
+    # tier, distinct from "model" (Sonnet, the default fast tier).
+    "haiku_model": "claude-haiku-5-5",
     # Tool permissions for the voice session. "ask" is the default ON
     # PURPOSE (safety is opt-out, never opt-in): when the agent wants a
     # gated tool (write a file, run a real command), it ASKS OUT LOUD

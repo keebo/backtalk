@@ -27,11 +27,12 @@ spoken reply, and typing while it talks interrupts it.
 
 THE VOICE CONSOLE: exact phrases, spoken (or typed) alone, control the
 session itself so you never go back to the keyboard: "clear the
-session" / "compact the session" / "switch to the deep model" / "back
-to the fast model" / "set effort to low" (or medium, high, max) /
-"usage report" / "go hands free" and "push to talk mode" (the MIC) /
-"stop asking for permission" and "start asking again" (permissions,
-called auto-approve, a different axis than the microphone on purpose).
+session" / "compact the session" / "switch to the deep model" / "switch
+to fable" / "switch to haiku" / "back to the fast model" / "set effort
+to low" (or medium, high, max) / "usage report" / "go hands free" and
+"push to talk mode" (the MIC) / "stop asking for permission" and
+"start asking again" (permissions, called auto-approve, a different
+axis than the microphone on purpose).
 And with permission_mode "ask" (the default), gated tool calls ASK OUT
 LOUD and your spoken yes or no decides them; any other answer is
 passed back to the agent as the reason.
@@ -630,6 +631,10 @@ CONSOLE_VERBS = {
                   "compact context", "slash compact"),
     "deep":      ("switch to the deep model", "use the deep model",
                   "slash model deep"),
+    "fable":     ("switch to fable", "switch to the fable model",
+                  "use fable", "use the fable model", "slash model fable"),
+    "haiku":     ("switch to haiku", "switch to the haiku model",
+                  "use haiku", "use the haiku model", "slash model haiku"),
     "fast":      ("switch to the fast model", "use the fast model",
                   "back to the fast model", "slash model fast"),
     "usage":     ("usage report", "slash usage"),
@@ -797,6 +802,16 @@ def _typed_reader_simple(q: "queue.Queue[str]"):
             return
         if line:
             q.put(line)
+
+
+def _browser_typed_reader(q: "queue.Queue[str]"):
+    """The face's chat box and model buttons (ai-visualizer's /type) feed
+    the same queue as terminal typing (daemon thread)."""
+    while True:
+        text = signals.get_typed_input()
+        if text:
+            q.put(text)
+        time.sleep(0.25)
 
 
 def _typed_reader(q: "queue.Queue[str]"):
@@ -983,6 +998,7 @@ async def speak_reply(brain: WarmBrain, mouth: Mouth, text: str):
             return
         pending += late + found
         late = []
+        signals.transcript(NAME, s)
         if first:
             log(f"[{NAME}] ({time.time()-t0:.1f}s to first) {s}"
                 + (f"  <directions: {pending}>" if pending else ""))
@@ -1002,7 +1018,13 @@ async def speak_reply(brain: WarmBrain, mouth: Mouth, text: str):
         while True:
             try:
                 async for sentence in brain.ask_stream(text):
-                    emit(sentence)
+                    if sentence is not None:
+                        emit(sentence)
+                    elif batch:
+                        # The agent may be off to run a tool: do not sit
+                        # on a lone sentence until it gets back.
+                        mouth.say_chunk(" ".join(batch), pending)
+                        pending, batch = [], []
                 break
             except OwnTurnStalled:
                 # The question has not gone out: the agent is on a turn
@@ -1113,6 +1135,9 @@ async def amain():
     log(f"[backtalk] up — agent={NAME} dir={CFG['agent_dir']} "
         f"model={brain.model} mic={mode} "
         f"(say 'goodbye {NAME.lower()}' to hang up)")
+    signals.set_model("fast")
+    signals.clear_visual_history()
+    signals.get_typed_input()      # drop a line typed while we were off
     mouth.say(CFG["greeting"])
 
     loop = asyncio.get_event_loop()
@@ -1199,6 +1224,8 @@ async def amain():
     speak_task: asyncio.Task | None = None
     typed_q: "queue.Queue[str]" = queue.Queue()
     threading.Thread(target=_typed_reader, args=(typed_q,), daemon=True).start()
+    threading.Thread(target=_browser_typed_reader, args=(typed_q,),
+                     daemon=True).start()
     typed_fut: asyncio.Future | None = None
 
     async def run_console(verb):
@@ -1239,9 +1266,23 @@ async def amain():
                       "get slower. Say back to the fast model when "
                       "you're done.")
             resp = await brain.command(f"/model {CFG['deep_model']}")
+            signals.set_model("deep")
             say_after = "Deep model online, for this session only."
+        elif verb == "fable":
+            mouth.say("Switching to Fable. Say back to the fast model "
+                      "when you're done.")
+            resp = await brain.command(f"/model {CFG['fable_model']}")
+            signals.set_model("fable")
+            say_after = "Fable online, for this session only."
+        elif verb == "haiku":
+            mouth.say("Switching to Haiku. Say back to the fast model "
+                      "when you're done.")
+            resp = await brain.command(f"/model {CFG['haiku_model']}")
+            signals.set_model("haiku")
+            say_after = "Haiku online, for this session only."
         elif verb == "fast":
             resp = await brain.command(f"/model {CFG['model']}")
+            signals.set_model("fast")
             say_after = "Back on the fast model."
         elif verb.startswith("effort:"):
             lvl = verb.split(":", 1)[1]
@@ -1342,6 +1383,7 @@ async def amain():
         asked."""
         nonlocal speak_task
         log(f"[you]    {text}")
+        signals.transcript("you", text)
         # A pending spoken permission ask owns the next utterance. Quit
         # wins, but only as an EXACT phrase here ("No! Don't hang up,
         # skip it" must stay a deny reason, not kill the session).
@@ -1502,6 +1544,7 @@ async def amain():
         # capture would turn one held utterance into two turns), and,
         # without barge-in, while the mouth speaks.
         mic_gate = (lambda: _MIC["btn"]
+                    or signals.is_silent_mode()
                     or (not barge_in and mouth.speaking))
         mic_fails = 0
         while True:
@@ -1566,6 +1609,9 @@ async def amain():
                 continue
             if press_fut in done:
                 down_t = press_fut.result(); press_fut = None
+                if signals.is_silent_mode():
+                    log("[ptt] press ignored: silent mode is on")
+                    continue
                 press_t = time.monotonic()
                 # When the key went down, for the permission question's
                 # two tests. The key listener's own reading is used when
@@ -1698,6 +1744,7 @@ async def amain():
             speak_task.cancel()
         mouth.shutdown()  # restores the music on Ctrl-C / crash paths too
         signals.static_stop()
+        signals.close_visualizer_tab()
         signals.set_state("idle")
         await brain.stop()
         log("[backtalk] hung up")

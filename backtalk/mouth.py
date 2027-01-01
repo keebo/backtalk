@@ -550,6 +550,12 @@ class Mouth:
         has gone to the speaker whole. It stays clear for text that is
         interrupted, or fails, before that. None when there was nothing
         to say."""
+        from backtalk import signals
+        # Every line of the voice line's own is captioned for the chat
+        # window. Silent mode: captioned only, never spoken.
+        signals.transcript(CFG.get("name") or "agent", text)
+        if signals.is_silent_mode():
+            return None
         sentences = split_sentences(text)
         played = threading.Event() if sentences else None
         for i, s in enumerate(sentences):
@@ -571,7 +577,10 @@ class Mouth:
         nothing. They are published when the speaker thread reaches that
         piece, which is after everything queued before it has played, and
         an interrupt drops it like any other piece."""
+        from backtalk import signals
         text = text.strip()
+        if signals.is_silent_mode():
+            text = ""          # directions still publish; no audio
         if text or directions:
             self._accept(text, directions or None)
 
