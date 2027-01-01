@@ -60,6 +60,8 @@ _ACTIVITY_FILE = os.path.join(_DIR, ".agent_activity")
 _SILENT_MODE_FILE = os.path.join(_DIR, ".silent_mode")
 _TYPED_INPUT_FILE = os.path.join(_DIR, ".typed_input")
 _TRANSCRIPT_MAX = 60
+_SOURCE_FILE = os.path.join(_DIR, ".voice_source")
+_ROSA_QUEUE_FILE = os.path.join(_DIR, ".rosa_queue.json")
 
 _BH = CFG.get("barehands_state_dir") or ""
 _BH_STATE = os.path.join(_BH, "state") if _BH else ""
@@ -436,6 +438,41 @@ def close_visualizer_tab():
                             capture_output=True, text=True, timeout=2.0)
         except Exception:
             pass
+
+
+def set_source(name: str):
+    """Which model is answering the turn now starting: "local" or
+    "cloud". Written right as a turn begins (thinking state), ahead of
+    the voice difference actually being audible, so the face can flag
+    it immediately rather than waiting for speech to start. Never
+    raises."""
+    try:
+        with open(_SOURCE_FILE, "w") as f:
+            f.write(name)
+    except OSError:
+        pass
+
+
+def rosa_read_queue() -> list:
+    """The Rosa job queue (ai-visualizer's /rosa_submit writes here,
+    _rosa_queue_loop in main.py drains it). Never raises -- an unreadable
+    or missing file just means no jobs yet."""
+    try:
+        with open(_ROSA_QUEUE_FILE) as f:
+            data = json.load(f)
+        return data if isinstance(data, list) else []
+    except (OSError, ValueError):
+        return []
+
+
+def rosa_write_queue(jobs: list):
+    """Never raises -- a failed write just means the UI's status lags
+    one tick behind, not a crashed voice line."""
+    try:
+        with open(_ROSA_QUEUE_FILE, "w") as f:
+            json.dump(jobs, f)
+    except OSError:
+        pass
 
 
 def _player_cmd(path: str) -> list[str] | None:

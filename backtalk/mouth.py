@@ -183,14 +183,14 @@ def split_sentences(text: str) -> list[str]:
     return parts or ([text.strip()] if text.strip() else [])
 
 
-def _stream_kokoro(text: str):
+def _stream_kokoro(text: str, voice: str | None = None):
     """One sentence -> int16 PCM chunks at 24kHz, in-process."""
     pipe = warm()
     try:
         speed = float(CFG.get("speed") or 1.0)
     except (TypeError, ValueError):
         speed = 1.0
-    for _, _, audio in pipe(text, voice=CFG["voice"], speed=speed):
+    for _, _, audio in pipe(text, voice=voice or CFG["voice"], speed=speed):
         a = np.asarray(audio, dtype=np.float32)
         if a.size:
             yield (np.clip(a, -1.0, 1.0) * 32767).astype(np.int16)
@@ -354,7 +354,8 @@ def _elevenlabs_ready() -> bool:
     return False
 
 
-def synth_stream(text: str, timeout: float = 30.0):
+def synth_stream(text: str, timeout: float = 30.0,
+                 voice: str | None = None):
     """One sentence -> yields (sample_rate, pcm_chunk) as the TTS
     renders. ElevenLabs when configured, Kokoro otherwise — and Kokoro
     as the fallback on ANY ElevenLabs failure. Degrade, never mute."""
@@ -366,7 +367,7 @@ def synth_stream(text: str, timeout: float = 30.0):
         except Exception as e:
             log(f"[mouth] elevenlabs failed ({str(e)[:60]}) — "
                 f"falling back to {CFG['voice']}")
-    for pcm in _stream_kokoro(text):
+    for pcm in _stream_kokoro(text, voice):
         yield KOKORO_RATE, pcm
 
 
@@ -470,10 +471,11 @@ _END = object()       # closes a piece's audio queue: nothing more is coming
 class _Piece:
     """One queued chunk of speech on its way from text to the speaker."""
     __slots__ = ("gen", "text", "directions", "audio", "picked", "started",
-                 "played")
+                 "played", "voice")
 
     def __init__(self, gen: int, text: str, directions, started=None,
-                 played=None):
+                 played=None, voice=None):
+        self.voice = voice               # None = the configured voice
         self.gen = gen                   # Mouth._gen when it was queued
         self.text = text                 # "" when it carries only directions
         self.directions = directions
@@ -530,13 +532,13 @@ class Mouth:
         return self._speaking.is_set()
 
     def _accept(self, text: str, directions=None, started=None,
-                played=None):
+                played=None, voice=None):
         with self._lock:
             self._owed += 1
             self._q.put(_Piece(self._gen, text, directions, started,
-                               played))
+                               played, voice))
 
-    def say(self, text: str, started=None):
+    def say(self, text: str, started=None, voice: str | None = None):
         """Queue text (split to sentences) for speech.
 
         `started`, when given, is called once, with no arguments, at the
@@ -553,13 +555,15 @@ class Mouth:
         from backtalk import signals
         # Every line of the voice line's own is captioned for the chat
         # window. Silent mode: captioned only, never spoken.
-        signals.transcript(CFG.get("name") or "agent", text)
+        speaker = (CFG.get("local_llm", {}).get("name") if voice
+                   else CFG.get("name"))
+        signals.transcript(speaker or "agent", text)
         if signals.is_silent_mode():
             return None
         sentences = split_sentences(text)
         played = threading.Event() if sentences else None
         for i, s in enumerate(sentences):
-            self._accept(s, started=started,
+            self._accept(s, started=started, voice=voice,
                          played=played if i == len(sentences) - 1 else None)
             started = None
         return played
@@ -685,7 +689,7 @@ class Mouth:
             # ElevenLabs it is a paid request. Nor is a piece with no
             # words: there is nothing to render.
             if piece.text and piece.gen == self._gen:
-                gen = synth_stream(piece.text)
+                gen = synth_stream(piece.text, voice=piece.voice)
                 try:
                     for item in gen:
                         if piece.gen != self._gen:

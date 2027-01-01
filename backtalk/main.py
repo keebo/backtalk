@@ -55,6 +55,7 @@ Say "goodbye <name>" / "end voice mode", alone, to hang up. Ctrl-C works.
 """
 import asyncio
 import json
+import os
 import queue
 import re
 import socket
@@ -64,7 +65,11 @@ import time
 import traceback
 import unicodedata
 
-from backtalk import signals
+# Eager, main-thread import: mlx-lm and kokoro first touching
+# transformers' lazy loader from two threads at once is a real race.
+import transformers  # noqa: F401
+
+from backtalk import router, signals
 from backtalk.brain import (DIRECTION_MAX, ConnectionLost, OwnTurnStalled,
                             TurnFailed, WarmBrain)
 from backtalk.config import CFG
@@ -146,6 +151,8 @@ _UNSPOKEN = object()
 # a second one posed over the first would take its answer and leave the
 # first to time out and be refused.
 _PERM_LOCK = asyncio.Lock()
+_ROUTER_STATE = {"pending_forward": None, "last_local_question": None}
+ROSA_QUEUE_MAX_CHARS = 40000
 _CONFIRM = {"verb": None, "at": 0.0}     # pending "say confirm" + when
 # What counts as the confirm, wherever the auto-approve question is asked.
 _CONFIRM_WORDS = ("confirm", "confirmed", "yes confirm", "yes confirmed")
@@ -962,6 +969,106 @@ def _failure_line(e):
     return "I hit an error on that one. The details are in the log."
 
 
+async def speak_reply_local(mouth: Mouth, text: str) -> bool:
+    """Answers entirely with the local model — no Claude turn at all,
+    so zero tokens spent. Returns True once spoken; False if local
+    generation failed, telling the caller to fall back to the normal
+    cloud path rather than going silent (degrade, never mute — same
+    rule mouth.py's ElevenLabs->Kokoro fallback follows).
+
+    KNOWN LIMITATION: a barge-in cancels the awaiting task, but MLX
+    generation itself has no cancellation hook, so a stray generation
+    can keep running in its executor thread for a second or two after
+    a cut — harmless (nothing is spoken from it, no side effects), just
+    not instantly reclaimed."""
+    from backtalk import local_llm
+
+    signals.set_source("local")
+    signals.set_state("thinking")
+    signals.static_start()
+    t0 = time.time()
+    loop = asyncio.get_event_loop()
+    try:
+        reply = await loop.run_in_executor(None, local_llm.generate, text)
+    except Exception as e:
+        log(f"[local] generation failed ({e}) — falling back to cloud")
+        return False
+    if not reply:
+        log("[local] empty reply — falling back to cloud")
+        return False
+    local_name = CFG.get("local_llm", {}).get("name") or "local"
+    log(f"[{local_name}] ({time.time() - t0:.1f}s) {reply}")
+    # Remembered unconditionally (not just when she offers to forward)
+    # so "Rosa, send that to Cipher" works any time Kevin decides he'd
+    # rather have Cipher's take, not just when she flags herself as
+    # out of scope.
+    _ROUTER_STATE["last_local_question"] = text
+    _ROUTER_STATE["pending_forward"] = (
+        text if router.is_forward_offer(reply) else None)
+    mouth.say(reply, voice=CFG.get("local_llm", {}).get("voice") or None)
+    signals.static_stop()
+    if not reply or signals.is_silent_mode():
+        signals.set_state("idle")
+    return True
+
+
+async def speak_reply_proofread(mouth: Mouth, text: str) -> bool:
+    """Proofread/tone-edit mode ("proofread this: ..."), Kevin's ask
+    2026-08-31: local_llm.edit() on the given text, written to a plain
+    text file he can open and copy from — never spoken aloud in full,
+    since reading paragraphs back out loud is a poor way to proofread.
+    Rosa has no file-write tool or agency here; this function
+    (deterministic backtalk code) does the writing itself, same trust
+    model as the existing log() calls — this does NOT reopen the
+    no-vault-access boundary, it's a fixed, hardcoded output path with
+    no LLM-directed file access at all. Returns True once handled;
+    False on failure, so the caller falls back to cloud rather than
+    going silent."""
+    import subprocess
+    from datetime import datetime
+    from pathlib import Path
+
+    from backtalk import local_llm
+
+    signals.set_source("local")
+    signals.set_state("thinking")
+    signals.static_start()
+    t0 = time.time()
+    loop = asyncio.get_event_loop()
+    try:
+        edited = await loop.run_in_executor(None, local_llm.edit, text)
+    except Exception as e:
+        log(f"[local] edit generation failed ({e}) — falling back to cloud")
+        return False
+    if not edited:
+        log("[local] empty edit reply — falling back to cloud")
+        return False
+
+    out_dir = Path(CFG.get("local_llm", {}).get("edit_output_dir")
+                   or "/Users/brown/Documents/Rosa")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_path = out_dir / f"proofread-{datetime.now():%Y-%m-%d-%H%M%S}.txt"
+    out_path.write_text(edited)
+    # Deterministic, not Rosa's doing — backtalk opens the one file it
+    # just wrote in the default text editor. No new capability for
+    # her: same fixed-path trust model as the write itself, just one
+    # more step so Kevin isn't hunting for it in the folder.
+    try:
+        subprocess.run(["open", str(out_path)], check=False)
+    except Exception as e:
+        log(f"[local] couldn't auto-open {out_path}: {e}")
+
+    local_name = CFG.get("local_llm", {}).get("name") or "local"
+    log(f"[{local_name}] (edit, {time.time() - t0:.1f}s) saved to {out_path}")
+    signals.static_stop()
+    confirmation = (f"Done — saved the edited version to your {local_name} "
+                    "folder.")
+    mouth.say(confirmation, voice=CFG.get("local_llm", {}).get("voice") or None)
+    if signals.is_silent_mode():
+        signals.set_state("idle")
+    return True
+
+
 async def speak_reply(brain: WarmBrain, mouth: Mouth, text: str):
     """First sentence ships alone (fast start); the rest go in
     2-sentence breaths — fuller chunks get livelier prosody (single
@@ -1099,6 +1206,145 @@ async def speak_reply(brain: WarmBrain, mouth: Mouth, text: str):
         mouth.say(_failure_line(e))
 
 
+async def route_turn(brain: WarmBrain, mouth: Mouth, text: str):
+    """Decide who answers. Everything goes to the agent unless the local
+    model is addressed by name, asked to proofread, or the person is
+    saying yes to her offer to forward a question (router.py)."""
+    local_on = CFG.get("local_llm", {}).get("enabled")
+    if local_on:
+        pending = _ROUTER_STATE["pending_forward"]
+        _ROUTER_STATE["pending_forward"] = None
+        last = _ROUTER_STATE["last_local_question"]
+        if router.is_resend_last(text) and last:
+            _ROUTER_STATE["last_local_question"] = None
+            text = last
+        else:
+            proof, is_proof = router.strip_proofread(text)
+            local, forced = router.strip_force_local(text)
+            try:
+                if is_proof:
+                    if await speak_reply_proofread(mouth, proof):
+                        return
+                elif forced:
+                    if await speak_reply_local(mouth, local):
+                        return
+                elif pending and router.is_affirmative(text):
+                    text = pending
+                else:
+                    text, _ = router.strip_force_cloud(text)
+            except asyncio.CancelledError:
+                signals.static_stop()
+                raise
+    signals.set_source("cloud")
+    await speak_reply(brain, mouth, text)
+
+
+def _rosa_queue_loop():
+    """Drains the Rosa job queue (ai-visualizer's /rosa_submit writes to
+    it; the reactor face's queue/outbox pop-outs poll it) -- Kevin's ask
+    2026-09-07: hand Rosa a specific file or pasted text plus an
+    instruction from the face itself, no live conversation turn needed.
+
+    Runs as its own daemon thread, independent of any live turn, since
+    MLX generation is blocking work anyway and this has nothing to do
+    with the async event loop driving actual conversation. One job at a
+    time, oldest pending first -- local_llm's model/lock is a single
+    shared instance, so there is no real parallelism to gain by doing
+    otherwise, only contention to avoid.
+
+    Same boundary as every other Rosa feature: THIS function (deterministic
+    backtalk code) does every file read and write. Rosa never touches the
+    filesystem herself -- delegate() just gets a prompt string, same as
+    when Cipher calls it directly via scripts/rosa_ask.py. Kevin building
+    a UI that hands her jobs directly, bypassing Cipher, is a deliberate
+    expansion of delegate()'s original "Cipher decides it's self-contained"
+    framing -- Kevin's own call to make for his own tool.
+
+    KNOWN LIMITATION: only runs while backtalk itself is running -- there
+    is no separate watcher process, so a job submitted while backtalk is
+    down just waits in the queue until the next launch."""
+    from pathlib import Path
+
+    from backtalk import local_llm
+
+    while True:
+        try:
+            jobs = signals.rosa_read_queue()
+            job = next((j for j in jobs if j.get("status") == "pending"), None)
+            if job is None:
+                time.sleep(2.0)
+                continue
+            job["status"] = "running"
+            signals.rosa_write_queue(jobs)
+            try:
+                if job.get("file_path"):
+                    content = Path(job["file_path"]).expanduser().read_text(
+                        encoding="utf-8", errors="replace")
+                else:
+                    content = job.get("text") or ""
+                if len(content) > ROSA_QUEUE_MAX_CHARS:
+                    raise ValueError(
+                        f"input is {len(content)} chars, over the "
+                        f"{ROSA_QUEUE_MAX_CHARS}-char cap for a single job")
+                prompt = f"{job['instruction']}\n\n{content}"
+                result = local_llm.delegate_job(prompt)
+                out_dir = Path(CFG.get("local_llm", {}).get("edit_output_dir")
+                               or "/Users/brown/Documents/Rosa")
+                out_dir.mkdir(parents=True, exist_ok=True)
+                out_path = out_dir / f"job-{job['id']}.txt"
+                out_path.write_text(result or "", encoding="utf-8")
+                job["status"] = "done"
+                job["result_path"] = str(out_path)
+            except Exception as e:
+                job["status"] = "error"
+                job["error"] = str(e)[:200]
+                log(f"[rosa-queue] job {job['id']} failed: {e!r}")
+            signals.rosa_write_queue(jobs)
+        except Exception as e:
+            log(f"[rosa-queue] loop error: {e!r}")
+            time.sleep(2.0)
+
+
+def _thread_monitor_loop():
+    """Watches this process's own OS thread count for the rest of its
+    life -- added 2026-11-24 after a real crash (TROUBLESHOOTING.md's
+    2026-11-24 entry) where a backtalk process up for ~5d21h died with
+    800 OS threads, 755 of them leaked MLX `StreamThread` scheduler
+    workers, aborting with a Metal GPU assertion failure. The exact
+    leaking call site (which of mouth/ears/local_llm, under what
+    trigger) is still unknown -- the short synthetic repro scripts
+    (repro_mlx_stream_leak*.py) never ran long enough to surface it.
+
+    This doesn't fix the leak -- it logs a real growth curve into
+    backtalk.log so the NEXT crash can be correlated against this same
+    log's own activity (state transitions, which subsystem was talking
+    when the count ticked up) instead of needing another blind multi-
+    day wait for a fresh crash-reporter dump to even confirm the shape
+    of the problem again.
+
+    `ps -M <pid>` (not `threading.active_count()`, which only sees
+    Python-level Thread objects, not MLX's native scheduler threads) --
+    the same tool the crash reporter itself counts with, and what
+    repro_mlx_stream_leak.py already used for the same reason.
+
+    Every 15 minutes: frequent enough to build a real curve over a
+    multi-day run (roughly 100-500 data points for any realistic
+    uptime before the next crash) without flooding backtalk.log."""
+    import subprocess
+
+    pid = os.getpid()
+    while True:
+        try:
+            out = subprocess.run(
+                ["ps", "-M", str(pid)], capture_output=True, text=True, timeout=10
+            ).stdout
+            count = max(0, len([line for line in out.strip().split("\n") if line.strip()]) - 1)
+            log(f"[thread-monitor] os_threads={count}")
+        except Exception as e:
+            log(f"[thread-monitor] failed: {e!r}")
+        time.sleep(15 * 60)
+
+
 async def amain():
     open_mic = "--open-mic" in sys.argv
     barge_in = "--barge-in" in sys.argv
@@ -1136,6 +1382,7 @@ async def amain():
         f"model={brain.model} mic={mode} "
         f"(say 'goodbye {NAME.lower()}' to hang up)")
     signals.set_model("fast")
+    signals.set_source("cloud")
     signals.clear_visual_history()
     signals.get_typed_input()      # drop a line typed while we were off
     mouth.say(CFG["greeting"])
@@ -1143,7 +1390,16 @@ async def amain():
     loop = asyncio.get_event_loop()
     # Warm the engines while the greeting plays: the STT model load and
     # the brain's prompt-cache toll both hide behind the spoken line.
-    loop.run_in_executor(None, warm_ears)
+    def _warm_models():
+        warm_ears()
+        if CFG.get("local_llm", {}).get("enabled"):
+            from backtalk import local_llm
+            try:
+                local_llm.warm()
+            except Exception as e:
+                log(f"[local_llm] warmup failed: {e!r}")
+
+    loop.run_in_executor(None, _warm_models)
     # THE BRAIN CONNECT, guarded. This is the one startup step that
     # needs a signed-in Claude Code, internet, and available usage.
     # When it fails or hangs, the mouth still works, so SAY SO instead
@@ -1224,6 +1480,9 @@ async def amain():
     speak_task: asyncio.Task | None = None
     typed_q: "queue.Queue[str]" = queue.Queue()
     threading.Thread(target=_typed_reader, args=(typed_q,), daemon=True).start()
+    if CFG.get("local_llm", {}).get("enabled"):
+        threading.Thread(target=_rosa_queue_loop, daemon=True).start()
+    threading.Thread(target=_thread_monitor_loop, daemon=True).start()
     threading.Thread(target=_browser_typed_reader, args=(typed_q,),
                      daemon=True).start()
     typed_fut: asyncio.Future | None = None
@@ -1492,7 +1751,7 @@ async def amain():
             mouth.say(_REBUILT_LINES[rebuilt])
             if rebuilt == "down":
                 return True
-        speak_task = asyncio.create_task(speak_reply(brain, mouth, text))
+        speak_task = asyncio.create_task(route_turn(brain, mouth, text))
         return True
 
     ptt = None

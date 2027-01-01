@@ -36,6 +36,7 @@ import sounddevice as sd
 import webrtcvad
 
 from backtalk.config import CFG
+from backtalk.mlx_lock import mlx_guard
 from backtalk.vlog import log
 
 RATE = 16000
@@ -380,9 +381,10 @@ def warm():
                 # This API has no separate load call: the first transcribe
                 # pulls and caches the weights. Warm on a beat of silence so
                 # the first real utterance does not pay for it.
-                mlx_whisper.transcribe(np.zeros(RATE // 10, dtype=np.float32),
-                                       path_or_hf_repo=repo, language="en",
-                                       verbose=None)
+                with mlx_guard("ears", timeout=120):
+                    mlx_whisper.transcribe(
+                        np.zeros(RATE // 10, dtype=np.float32),
+                        path_or_hf_repo=repo, language="en", verbose=None)
                 _model, _backend = repo, "mlx"
             else:
                 from faster_whisper import WhisperModel
@@ -438,9 +440,14 @@ def transcribe(pcm: np.ndarray) -> str:
     lang = "en" if CFG["stt_model"].endswith(".en") else None
     if _backend == "mlx":
         import mlx_whisper
-        text = mlx_whisper.transcribe(audio, path_or_hf_repo=model,
-                                      temperature=0.0, language=lang,
-                                      verbose=None)["text"].strip()
+        # Long wait on purpose: a Rosa job can hold the GPU for a while,
+        # and what was said must not be thrown away meanwhile.
+        with mlx_guard("ears", timeout=120) as acquired:
+            if not acquired:
+                return ""
+            text = mlx_whisper.transcribe(audio, path_or_hf_repo=model,
+                                          temperature=0.0, language=lang,
+                                          verbose=None)["text"].strip()
     else:
         segments, _ = model.transcribe(audio, temperature=0.0, language=lang)
         text = "".join(s.text for s in segments).strip()
